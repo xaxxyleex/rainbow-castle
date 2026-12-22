@@ -262,3 +262,18 @@ create index if not exists rc_shortages_created_by_idx on public.rc_shortages(cr
 create index if not exists rc_shortages_resolved_by_idx on public.rc_shortages(resolved_by);
 
 commit;
+
+-- Login alias: no email or password stored here. Map the confirmed auth UUID separately.
+begin;
+create table if not exists public.rc_login_aliases (
+ alias text primary key check(alias ~ '^[0-9]{4,12}$'),
+ user_id uuid unique not null references auth.users(id) on delete cascade
+);
+alter table public.rc_login_aliases enable row level security;
+revoke all on public.rc_login_aliases from public,anon,authenticated;
+grant select on public.rc_login_aliases to service_role;
+create policy rc_alias_owner_read on public.rc_login_aliases for select to authenticated using(user_id=(select auth.uid()));
+grant select(alias,user_id) on public.rc_login_aliases to authenticated;
+revoke select on public.rc_login_aliases from service_role;
+commit;
+
