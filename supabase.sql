@@ -1,0 +1,126 @@
+-- Rainbow Castle shared database, run once in a new Supabase project.
+-- Create Auth users in dashboard, then insert user_id and role into rc_members.
+begin;
+create table if not exists public.rc_members(
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  role text not null check(role in ('manager','staff'))
+);
+alter table public.rc_members enable row level security;
+create or replace function public.rc_role() returns text
+language sql stable security definer set search_path = '' as $$
+  select role from public.rc_members where user_id=auth.uid()
+$$;
+revoke all on function public.rc_role() from public;
+grant execute on function public.rc_role() to authenticated;
+create policy rc_members_own on public.rc_members for select to authenticated using (user_id=auth.uid());
+
+create table public.rc_slots(
+ id text primary key,
+ branch integer not null check(branch in(1,2)),
+ machine text not null check(machine in('yellow','red')),
+ number integer not null check(number between 1 and 33),
+ grade text not null check(grade in('A','B')),
+ display_group text not null check(length(display_group) between 1 and 35),
+ note text not null default '' check(length(note)<=150),
+ items jsonb not null default '[]'::jsonb check(jsonb_typeof(items)='array' and jsonb_array_length(items)<=3),
+ unique(branch,machine,number),
+ check(id=branch::text||'-'||machine||'-'||number::text),
+ check(grade=case when number<=17 or number between 20 and 23 then 'A' else 'B' end)
+);
+insert into public.rc_slots(id,branch,machine,number,grade,display_group)
+select b::text||'-'||m||'-'||n::text,b,m,n,
+ case when n<=17 or n between 20 and 23 then 'A' else 'B' end,
+ case when n<=4 then 'A-01' when n<=8 then 'A-02' when n<=11 then 'A-03' when n<=17 then 'A-04' when n<=19 then 'B-01' when n<=23 then 'A-05' when n<=27 then 'B-02' else 'B-03' end
+from generate_series(1,2) b cross join (values('yellow'),('red')) machines(m) cross join generate_series(1,33) n;
+
+create table public.rc_progress(
+ slot_id text primary key references public.rc_slots(id),
+ item_id text,
+ status text not null check(status in('filled','empty')),
+ checked_on date not null default (now() at time zone 'Asia/Seoul')::date,
+ updated_at timestamptz not null default now(),
+ updated_by uuid references auth.users(id)
+);
+create table public.rc_shortages(
+ id uuid primary key default gen_random_uuid(),
+ slot_id text not null references public.rc_slots(id),
+ item_id text not null,
+ rank integer not null check(rank between 1 and 3),
+ name text not null check(length(name)<=80),
+ image text not null default '' check(length(image)<=240000),
+ created_at timestamptz not null default now(),
+ created_by uuid references auth.users(id),
+ resolved_at timestamptz,
+ resolved_by uuid references auth.users(id)
+);
+create unique index rc_open_request_unique on public.rc_shortages(slot_id,item_id) where resolved_at is null;
+alter table public.rc_slots enable row level security;
+alter table public.rc_progress enable row level security;
+alter table public.rc_shortages enable row level security;
+create policy rc_slots_select on public.rc_slots for select to authenticated using(public.rc_role() in('staff','manager'));
+create policy rc_slots_edit on public.rc_slots for update to authenticated using(public.rc_role()='manager') with check(public.rc_role()='manager');
+create policy rc_progress_select on public.rc_progress for select to authenticated using(public.rc_role() in('staff','manager'));
+create policy rc_shortages_select on public.rc_shortages for select to authenticated using(public.rc_role() in('staff','manager'));
+-- Only permitted columns may be changed by a manager; a staff member cannot alter slot plans.
+revoke all on public.rc_members,public.rc_slots,public.rc_progress,public.rc_shortages from anon,authenticated;
+grant select on public.rc_members,public.rc_slots,public.rc_progress,public.rc_shortages to authenticated;
+grant update(display_group,note,items) on public.rc_slots to authenticated;
+
+create or replace function public.rc_validate_items() returns trigger language plpgsql set search_path='' as $$
+declare it jsonb;
+begin
+  for it in select value from jsonb_array_elements(new.items) loop
+    if jsonb_typeof(it)<>'object' or coalesce(it->>'id','')='' or length(it->>'id')>100
+      or coalesce(it->>'name','')='' or length(it->>'name')>80
+      or length(coalesce(it->>'color',''))>40 or length(coalesce(it->>'location',''))>80
+      or length(coalesce(it->>'image',''))>240000
+      or (coalesce(it->>'image','')<>'' and it->>'image' !~ '^data:image/jpeg;base64,[A-Za-z0-9+/=]+$')
+    then raise exception 'Invalid product'; end if;
+  end loop;
+  if (select count(distinct x->>'id') from jsonb_array_elements(new.items) x)<>jsonb_array_length(new.items)
+    then raise exception 'Duplicate product IDs'; end if;
+  return new;
+end $$;
+create trigger rc_items_validate before update of items on public.rc_slots for each row execute function public.rc_validate_items();
+
+create or replace function public.rc_report_missing(p_slot text,p_item text) returns void
+language plpgsql security definer set search_path='' as $$
+declare item jsonb; pos bigint;
+begin
+ if coalesce(public.rc_role(),'') not in('manager','staff') then raise exception 'Not authorized'; end if;
+ select x.value,x.ordinality into item,pos from public.rc_slots s, jsonb_array_elements(s.items) with ordinality x where s.id=p_slot and x.value->>'id'=p_item;
+ if item is null then raise exception '상품이 변경되었습니다. 새로고침하세요.'; end if;
+ insert into public.rc_shortages(slot_id,item_id,rank,name,image,created_by)
+ values(p_slot,p_item,pos::integer,item->>'name',coalesce(item->>'image',''),auth.uid())
+ on conflict(slot_id,item_id) where resolved_at is null do nothing;
+end $$;
+create or replace function public.rc_record_progress(p_slot text,p_item text,p_status text) returns void
+language plpgsql security definer set search_path='' as $$
+declare plan jsonb;
+begin
+ if coalesce(public.rc_role(),'') not in('manager','staff') then raise exception 'Not authorized'; end if;
+ select items into plan from public.rc_slots where id=p_slot;
+ if plan is null or jsonb_array_length(plan)=0 then raise exception '상품 미등록'; end if;
+ if p_status='filled' then
+   if not exists(select 1 from jsonb_array_elements(plan) x where x->>'id'=p_item) or exists(select 1 from public.rc_shortages a where a.slot_id=p_slot and a.item_id=p_item and a.resolved_at is null) then raise exception '상품/재고 상태를 다시 확인하세요.'; end if;
+ elsif p_status='empty' then
+   if exists(select 1 from jsonb_array_elements(plan) x where not exists(select 1 from public.rc_shortages a where a.slot_id=p_slot and a.item_id=x->>'id' and a.resolved_at is null)) then raise exception '각 상품의 재고 확인 필요'; end if;
+   p_item=null;
+ else raise exception 'Invalid status'; end if;
+ insert into public.rc_progress(slot_id,item_id,status,checked_on,updated_at,updated_by)
+ values(p_slot,p_item,p_status,(now() at time zone 'Asia/Seoul')::date,now(),auth.uid())
+ on conflict(slot_id) do update set item_id=excluded.item_id,status=excluded.status,checked_on=excluded.checked_on,updated_at=excluded.updated_at,updated_by=excluded.updated_by;
+end $$;
+create or replace function public.rc_resolve_missing(p_id uuid) returns void
+language plpgsql security definer set search_path='' as $$
+begin
+ if coalesce(public.rc_role(),'')<>'manager' then raise exception 'Not authorized'; end if;
+ update public.rc_shortages set resolved_at=now(),resolved_by=auth.uid() where id=p_id and resolved_at is null;
+end $$;
+revoke all on function public.rc_report_missing(text,text),public.rc_record_progress(text,text,text),public.rc_resolve_missing(uuid) from public;
+grant execute on function public.rc_report_missing(text,text),public.rc_record_progress(text,text,text),public.rc_resolve_missing(uuid) to authenticated;
+commit;
+
+-- Dashboard > Authentication > Users: create separate owner/employee accounts.
+-- Dashboard > SQL editor: replace the example UUIDs with actual Auth user IDs (no passwords in SQL).
+-- insert into public.rc_members(user_id,role) values ('actual-owner-uuid','manager'),('actual-staff-uuid','staff');
