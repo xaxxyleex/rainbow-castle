@@ -1,0 +1,12 @@
+.rc-install{display:block;min-height:48px;width:100%;margin:16px 0 0;border:1px solid #e0e0e5;border-radius:13px;background:#fff;color:#242428;font-weight:650;font-size:15px;padding:12px 16px;text-align:center;cursor:pointer}
+.rc-install:hover{background:#f4f4f7}
+.rc-install-dialog{box-sizing:border-box;color:#202024;border:0;border-radius:22px;padding:22px;width:calc(100% - 40px);max-width:420px;box-shadow:0 12px 60px #0003;font-family:inherit;background:#fff}
+.rc-install-dialog::backdrop{background:#16162288}
+.rc-install-head{display:flex;align-items:center;gap:12px}
+.rc-install-head img{border-radius:12px;flex-shrink:0}
+.rc-install-head h2{font-size:19px;margin:0;letter-spacing:-.6px}
+.rc-install-head p{font-size:14px;color:#71717a;margin:4px 0}
+.rc-install-dialog ol{margin:20px 0;padding-left:24px;line-height:1.6}
+.rc-install-dialog li{font-size:16px;margin:10px 0;padding-left:3px}
+.rc-install-close{min-height:48px;width:100%;background:#252528;color:white;border-radius:12px;font-size:16px;font-weight:700}
+@media(display-mode:standalone){.rc-install{display:none!important}}
